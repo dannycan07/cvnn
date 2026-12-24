@@ -10,19 +10,23 @@ import torch.nn as nn, torch.nn.functional as F
 p=argparse.ArgumentParser()
 p.add_argument('--data');p.add_argument('--arm');p.add_argument('--seed',type=int);p.add_argument('--epochs',type=int,default=20000)
 p.add_argument('--lr',type=float,default=1e-3);p.add_argument('--cosine',type=int,default=0);p.add_argument('--out');p.add_argument('--bench',type=int,default=0)
-a=p.parse_args(); torch.set_num_threads(1)
+p.add_argument('--device',default='cpu');p.add_argument('--noise',type=float,default=0)
+a=p.parse_args(); wide=a.arm=='rvwide'; a.arm='rv' if wide else a.arm; torch.set_num_threads(1)
 sb=a.data.startswith('SB')
 z=np.load(f'data/{a.data}.npz');raw=z['x'];n=2 if sb else 8;raw=raw.conj() if a.data=='FMO6' else raw;S=40 if sb else 80
 iu=[(i,j) for i in range(n) for j in range(i,n)]; col=[1+n*i+j for i,j in iu]
 R=raw[:,:,col]; diag=[k for k,(i,j) in enumerate(iu) if i==j]; off=[k for k in range(len(iu)) if k not in diag]
-C=R.copy(); C[:,:,diag]=R[:,:,diag].real*(1+1j)
+# --noise: networks see Rn in training, validation and the rollout seed; test metrics are against clean R
+g0=np.random.default_rng(5); Rn=R+a.noise*(g0.normal(size=R.shape)+1j*g0.normal(size=R.shape)) if a.noise else R.copy()
+Rn[:,:,diag]=Rn[:,:,diag].real
+C=Rn.copy(); C[:,:,diag]=Rn[:,:,diag].real*(1+1j)
 if a.arm=='rv':   # order: populations real only, coherences Re,Im
     chan=[];
     for k in range(len(iu)): chan+= [(k,0)] if k in diag else [(k,0),(k,1)]
-    D=np.stack([R[:,:,k].real if q==0 else R[:,:,k].imag for k,q in chan],-1)
+    D=np.stack([Rn[:,:,k].real if q==0 else Rn[:,:,k].imag for k,q in chan],-1)
     dch=[c for c,(k,q) in enumerate(chan) if k in diag]
 else: D=np.concatenate([C.real,C.imag],-1); dch=diag; chan=[(k,0) for k in range(len(iu))]+[(k,1) for k in range(len(iu))]
-D=torch.tensor(D,dtype=torch.float32)
+D=torch.tensor(D,dtype=torch.float32,device=a.device)
 perm=np.random.default_rng(0).permutation(len(D)); nte=int(.2*len(D));nva=int(.1*len(D)); te,va,tr=perm[:nte],perm[nte:nte+nva],perm[nte+nva:]
 def win(ix):
     X,Y=[],[]
@@ -43,6 +47,7 @@ class Net(nn.Module):
         for l in s.l[:-1]: x=F.relu(l(x))
         return s.l[-1](x)
 hc,hr=(42,64) if sb else (111,128)
+if wide: hr=2*hc   # width control: as many real hidden units as the CVNN, at ~2x its parameters
 target=2*sum((i+1)*o for i,o in [(81*nc//2,hc),(hc,hc),(hc,hc),(hc,hc),(hc,S*nc//2)]) if a.arm!='rv' else None
 if a.arm=='cv':
     net=Net(CL,81*nc//2,hc,S*nc//2)
@@ -54,6 +59,7 @@ if a.arm=='cv':
 else:
     if a.arm=='rvenc': hr=min(range(8,400),key=lambda h:abs(81*nc*h+h+3*(h*h+h)+h*S*nc+S*nc-target))
     net=Net(RL,81*nc,hr,S*nc); didx=torch.tensor([[t*nc+d for d in dch] for t in range(S)])
+net=net.to(a.device); didx=didx.to(a.device)
 def loss(P,T): return F.mse_loss(P,T)+((P[:,didx].sum(-1)-1)**2).mean()
 def rollout(ix):
     W=D[ix][:,:81]; out=[]
@@ -61,7 +67,7 @@ def rollout(ix):
         for _ in range(320//S):
             q=ug(net(g(W.flatten(1),81)),S) if a.arm=='cv' else net(W.flatten(1))
             q=q.view(len(ix),S,nc); out.append(q); W=torch.cat([W[:,S:],q],1)
-    Q=torch.cat(out,1).numpy().astype(float); P=np.zeros((len(ix),320,len(iu)),complex)
+    Q=torch.cat(out,1).cpu().numpy().astype(float); P=np.zeros((len(ix),320,len(iu)),complex)
     for c,(k,q) in enumerate(chan):
         if k in diag and q==1: continue
         P[:,:,k]+=Q[:,:,c]*(1 if q==0 else 1j)
@@ -78,7 +84,7 @@ sch=torch.optim.lr_scheduler.CosineAnnealingLR(opt,E) if a.cosine else None
 best=(9e9,None,0);hist=[];t0=time.time();done=0
 ck=a.out+'.ck' if a.out else None
 if ck and os.path.exists(ck):
-    c=torch.load(ck,weights_only=False);net.load_state_dict(c['net']);opt.load_state_dict(c['opt']);best=c['best'];hist=c['hist'];done=c['ep'];t0-=c['t']
+    c=torch.load(ck,weights_only=False,map_location=a.device);net.load_state_dict(c['net']);opt.load_state_dict(c['opt']);best=c['best'];hist=c['hist'];done=c['ep'];t0-=c['t']
     if sch: sch.load_state_dict(c['sch'])
 for ep in range(done+1,E+1):
     opt.zero_grad();l=loss(net(X),Y);l.backward();opt.step()
