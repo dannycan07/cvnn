@@ -10,7 +10,7 @@ import torch.nn as nn, torch.nn.functional as F
 p=argparse.ArgumentParser()
 p.add_argument('--data');p.add_argument('--arm');p.add_argument('--seed',type=int);p.add_argument('--epochs',type=int,default=20000)
 p.add_argument('--lr',type=float,default=1e-3);p.add_argument('--cosine',type=int,default=0);p.add_argument('--out');p.add_argument('--bench',type=int,default=0)
-p.add_argument('--device',default='cpu');p.add_argument('--noise',type=float,default=0)
+p.add_argument('--device',default='cpu');p.add_argument('--noise',type=float,default=0);p.add_argument('--split',default='random',choices=['random','lowlam'])
 a=p.parse_args(); wide=a.arm=='rvwide'; a.arm='rv' if wide else a.arm; torch.set_num_threads(1)
 sb=a.data.startswith('SB')
 z=np.load(f'data/{a.data}.npz');raw=z['x'];n=2 if sb else 8;raw=raw.conj() if a.data=='FMO6' else raw;S=40 if sb else 80
@@ -28,6 +28,9 @@ if a.arm=='rv':   # order: populations real only, coherences Re,Im
 else: D=np.concatenate([C.real,C.imag],-1); dch=diag; chan=[(k,0) for k in range(len(iu))]+[(k,1) for k in range(len(iu))]
 D=torch.tensor(D,dtype=torch.float32,device=a.device)
 perm=np.random.default_rng(0).permutation(len(D)); nte=int(.2*len(D));nva=int(.1*len(D)); te,va,tr=perm[:nte],perm[nte:nte+nva],perm[nte+nva:]
+if a.split=='lowlam':   # test on the lowest fifth of coupling strengths, unseen in training and validation (as scouting/linear_baseline/gausskrr_holdout.py)
+    K=z['keys'];j=0 if sb else 1;lv=np.unique(K[:,j]);hh=np.isin(K[:,j],lv[:max(1,len(lv)//5)])
+    rest=np.random.default_rng(0).permutation(np.where(~hh)[0]);te=np.where(hh)[0];va=rest[:len(rest)//8];tr=rest[len(rest)//8:]
 def win(ix):
     X,Y=[],[]
     for k in range(320//S): X.append(D[ix,k*S:81+k*S]);Y.append(D[ix,81+k*S:81+(k+1)*S])
