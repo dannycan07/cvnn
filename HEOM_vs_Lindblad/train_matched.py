@@ -10,7 +10,7 @@ import torch.nn as nn, torch.nn.functional as F
 p=argparse.ArgumentParser()
 p.add_argument('--data');p.add_argument('--arm');p.add_argument('--seed',type=int);p.add_argument('--epochs',type=int,default=20000)
 p.add_argument('--lr',type=float,default=1e-3);p.add_argument('--cosine',type=int,default=0);p.add_argument('--out');p.add_argument('--bench',type=int,default=0)
-p.add_argument('--device',default='cpu');p.add_argument('--noise',type=float,default=0);p.add_argument('--split',default='random',choices=['random','lowlam'])
+p.add_argument('--device',default='cpu');p.add_argument('--noise',type=float,default=0);p.add_argument('--split',default='random',choices=['random','lowlam','paper'])
 a=p.parse_args(); wide=a.arm=='rvwide'; a.arm='rv' if wide else a.arm; torch.set_num_threads(1)
 sb=a.data.startswith('SB')
 z=np.load(f'data/{a.data}.npz');raw=z['x'];n=2 if sb else 8;raw=raw.conj() if a.data=='FMO6' else raw;S=40 if sb else 80
@@ -31,11 +31,21 @@ perm=np.random.default_rng(0).permutation(len(D)); nte=int(.2*len(D));nva=int(.1
 if a.split=='lowlam':   # test on the lowest fifth of coupling strengths, unseen in training and validation (as scouting/linear_baseline/gausskrr_holdout.py)
     K=z['keys'];j=0 if sb else 1;lv=np.unique(K[:,j]);hh=np.isin(K[:,j],lv[:max(1,len(lv)//5)])
     rest=np.random.default_rng(0).permutation(np.where(~hh)[0]);te=np.where(hh)[0];va=rest[:len(rest)//8];tr=rest[len(rest)//8:]
+if a.split=='paper':   # spin-boson only: 400 training runs by farthest-point sampling on raw (lambda,gamma,beta), windows split 80/20 as in the paper's prep script.
+    # First point unknown; raw axes and these starts keep both test runs named in the paper's scripts (lambda .6, gamma 8 and 9, beta 1) out of training.
+    assert sb; K=z['keys']; clue=[i for i,k in enumerate(K) if k[0]==.6 and k[1] in(8,9) and k[2]==1]
+    def fps(i0):
+        s=[i0];d=np.linalg.norm(K-K[i0],axis=1);d[i0]=-1
+        while len(s)<400: i=int(d.argmax());s.append(i);d=np.minimum(d,np.linalg.norm(K-K[i],axis=1));d[s]=-1
+        return np.array(s)
+    ok=[s for s in map(fps,np.random.default_rng(0).permutation(500)[:30]) if not np.isin(clue,s).any()]
+    tr=ok[a.seed%len(ok)]; te=np.setdiff1d(np.arange(500),tr); va=tr[:50]   # va only feeds the logged rollouts
 def win(ix):
     X,Y=[],[]
     for k in range(320//S): X.append(D[ix,k*S:81+k*S]);Y.append(D[ix,81+k*S:81+(k+1)*S])
     return torch.cat(X).flatten(1),torch.cat(Y).flatten(1)
 nc=D.shape[-1]; X,Y=win(tr);Xv,Yv=win(va)
+if a.split=='paper': q=np.random.default_rng(a.seed).permutation(len(X));k=int(.8*len(X));Xv,Yv,X,Y=X[q[k:]],Y[q[k:]],X[q[:k]],Y[q[:k]]
 torch.manual_seed(a.seed)
 class CL(nn.Module):     # W=(Wr,Wi) applied as the real block matrix [[Wr,-Wi],[Wi,Wr]] in one real matmul
     def __init__(s,i,o):
